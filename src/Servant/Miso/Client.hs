@@ -9,6 +9,8 @@
 {-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE PolyKinds             #-}
+{-# LANGUAGE FlexibleContexts      #-}
+{-# LANGUAGE UndecidableInstances  #-}
 -----------------------------------------------------------------------------
 module Servant.Miso.Client
   ( HasClient (..)
@@ -17,13 +19,19 @@ module Servant.Miso.Client
   , toClient
   , Request (..)
   , Response (..)
+  , AsMisoClient
+  , BearerToken (..)
   ) where
 -----------------------------------------------------------------------------
 import           Miso.JSON
 import qualified Data.Map.Strict as M
 import           GHC.TypeLits
 import           Data.Proxy
+import           Data.Singletons.Bool (SBoolI)
 import           Servant.API hiding (MimeRender(..), MimeUnrender(..))
+import           Servant.API.Modifiers (FoldRequired, RequiredArgument, foldRequiredArgument)
+import           Servant.Auth (Auth)
+import           Servant.API.Generic (GenericMode (..), GenericServant, ToServant, ToServantApi, fromServant)
 import           Data.Kind
 import           Data.Map (Map)
 -----------------------------------------------------------------------------
@@ -159,16 +167,44 @@ instance HasClient EmptyAPI where
   type ClientType EmptyAPI = IO ()
   toClientInternal _ _ = pure ()
 -----------------------------------------------------------------------------
-instance (ToMisoString a, HasClient api, KnownSymbol name) => HasClient (QueryParam name a :> api) where
-  type ClientType (QueryParam name a :> api) = Maybe a -> ClientType api
-  toClientInternal Proxy request = \case
-    Nothing ->
-      toClientInternal (Proxy @api) request
-    Just param ->
-      toClientInternal (Proxy @api) request {
-        _queryParams = M.insert name (ms param) (_queryParams request)
-      } where
-          name = ms $ symbolVal (Proxy @name)
+-- | A query parameter with modifiers: a required one takes the value, an optional one takes a 'Maybe'. Other
+-- modifiers, such as 'Description', do not change the client.
+instance (ToMisoString a, HasClient api, KnownSymbol name, SBoolI (FoldRequired mods)) => HasClient (QueryParam' mods name a :> api) where
+  type ClientType (QueryParam' mods name a :> api) = RequiredArgument mods a -> ClientType api
+  toClientInternal Proxy request =
+    foldRequiredArgument @mods @a (Proxy @mods) withParam (maybe (toClientInternal (Proxy @api) request) withParam)
+    where
+      name = ms $ symbolVal (Proxy @name)
+      withParam :: a -> ClientType api
+      withParam param =
+        toClientInternal (Proxy @api) request {
+          _queryParams = M.insert name (ms param) (_queryParams request)
+        }
+-----------------------------------------------------------------------------
+-- | Documentation only.
+instance HasClient api => HasClient (Description desc :> api) where
+  type ClientType (Description desc :> api) = ClientType api
+  toClientInternal Proxy req = toClientInternal (Proxy @api) req
+-----------------------------------------------------------------------------
+-- | Documentation only.
+instance HasClient api => HasClient (Summary desc :> api) where
+  type ClientType (Summary desc :> api) = ClientType api
+  toClientInternal Proxy req = toClientInternal (Proxy @api) req
+-----------------------------------------------------------------------------
+-- | How the fields of a record of routes are made into a client.
+data AsMisoClient
+-----------------------------------------------------------------------------
+instance GenericMode AsMisoClient where
+  type AsMisoClient :- api = ClientType api
+-----------------------------------------------------------------------------
+instance
+  ( HasClient (ToServantApi api)
+  , GenericServant api AsMisoClient
+  , ClientType (ToServantApi api) ~ ToServant api AsMisoClient
+  ) => HasClient (NamedRoutes api) where
+  type ClientType (NamedRoutes api) = api AsMisoClient
+  toClientInternal Proxy req =
+    fromServant (toClientInternal (Proxy @(ToServantApi api)) req)
 -----------------------------------------------------------------------------
 instance (ToMisoString a, HasClient api) => HasClient (Fragment a :> api) where
   type ClientType (Fragment a :> api) = a -> ClientType api
@@ -196,6 +232,31 @@ instance (MimeUnrender t response, ReflectMethod method) => HasClient (Verb meth
                 errorful resp { errorMessage = Just errorMessage_, body = errorMessage_ }
               Right result ->
                 successful $ resp { body = result }
+-----------------------------------------------------------------------------
+-- | A response that has no body, whatever the content types say, such as a 204. It is not decoded.
+instance {-# OVERLAPPING #-} ReflectMethod method => HasClient (Verb method code (t ': ts) NoContent) where
+  type ClientType (Verb method code (t ': ts) NoContent)
+     = (Response NoContent -> IO ())
+    -> (Response MisoString -> IO ())
+    -> IO ()
+  toClientInternal Proxy req@Request {..} successful errorful = do
+    body_ <- sequenceA _reqBody
+    fetch (makeFullPath req) method body_ (M.toList (_headers <> acceptHeader))
+      (successful . fmap (\() -> NoContent)) (onFetchError errorful) NONE
+        where
+          method = ms $ reflectMethod (Proxy @method)
+          acceptHeader = M.singleton (ms "Accept") (ms "*/*")
+-----------------------------------------------------------------------------
+-- | A response whose headers a client does not read: the value comes as it does without them.
+instance {-# OVERLAPPING #-} (MimeUnrender t response, ReflectMethod method, BuildHeadersTo hs) => HasClient (Verb method code (t ': ts) (Headers hs response)) where
+  type ClientType (Verb method code (t ': ts) (Headers hs response))
+     = (Response (Headers hs response) -> IO ())
+    -> (Response MisoString -> IO ())
+    -> IO ()
+  toClientInternal Proxy req successful errorful =
+    toClientInternal (Proxy @(Verb method code (t ': ts) response)) req
+      (successful . fmap (\value -> Headers value (buildHeadersTo [])))
+      errorful
 -----------------------------------------------------------------------------
 instance ReflectMethod method => HasClient (NoContentVerb method) where
   type ClientType (NoContentVerb method)
@@ -281,4 +342,15 @@ instance HasClient api => HasClient (RemoteHost :> api) where
 instance HasClient api => HasClient (CaptureAll sym a :> api) where
   type ClientType (CaptureAll sym a :> api) = ClientType api
   toClientInternal Proxy req = toClientInternal (Proxy @api) req
+-----------------------------------------------------------------------------
+-- | An access token, as the identity provider gave it.
+newtype BearerToken = BearerToken MisoString
+-----------------------------------------------------------------------------
+-- | A route that servant-auth protects takes the bearer token, which it sends in the @Authorization@ header.
+instance HasClient api => HasClient (Auth auths user :> api) where
+  type ClientType (Auth auths user :> api) = BearerToken -> ClientType api
+  toClientInternal Proxy request (BearerToken token) =
+    toClientInternal (Proxy @api) request
+      { _headers = M.insert (ms "Authorization") (ms "Bearer " <> token) (_headers request)
+      }
 -----------------------------------------------------------------------------
